@@ -1,0 +1,1062 @@
+This `user_credentials` table is one of the most important tables in your Spring Security WebAuthn / Passkeys application.
+
+It stores the authenticator credentials registered by users, such as passkeys created using Windows Hello, Touch ID, Android biometrics, security keys, or password managers.
+
+The table allows your application to:
+
+1. Remember which passkeys belong to each user.
+2. Verify that a passkey presented during login belongs to that user.
+3. Verify cryptographic signatures using the stored public key.
+4. Detect suspicious authenticator behavior using the signature counter.
+5. Track passkey usage and authenticator backup information.
+
+Let's walk through each column, when it is populated, and where it is used during registration and authentication.
+
+# 1. Understanding the table structure
+
+sql
+
+```sql
+CREATE TABLE IF NOT EXISTS user_credentials (
+    id VARCHAR(255) DEFAULT RANDOM_UUID() PRIMARY KEY,
+    user_entity_user_id VARCHAR(255) NOT NULL,
+    credential_id VARCHAR(1024) NOT NULL UNIQUE,
+    public_key TEXT NOT NULL,
+    signature_count BIGINT NOT NULL,
+    public_key_credential_type VARCHAR(32) NOT NULL,
+    created TIMESTAMP NOT NULL,
+    last_used TIMESTAMP,
+    label VARCHAR(512),
+    backup_eligible BOOLEAN NOT NULL DEFAULT FALSE,
+    backup_state BOOLEAN NOT NULL DEFAULT FALSE,
+    uv_initialized BOOLEAN NOT NULL DEFAULT FALSE,
+    authenticator_transports VARCHAR(512),
+    attestation_object VARBINARY(1024),
+    attestation_client_data_json VARBINARY(1024),
+    FOREIGN KEY (user_entity_user_id) REFERENCES user_entities(id)
+);
+```
+
+There are three broad categories of information:
+
+| Category | Columns | Purpose |
+| --- | --- | --- |
+| Identification | `id`, `user_entity_user_id`, `credential_id` | Identify the credential and its owner |
+| Cryptographic verification | `public_key`, `signature_count`, `public_key_credential_type` | Verify authentication |
+| Metadata and authenticator state | Remaining columns | Track device, usage, backup and registration information |
+
+# 2. Explanation of each column
+
+## A. Identification columns
+
+### 1. `id`
+
+sql
+
+```sql
+id VARCHAR(255) DEFAULT RANDOM_UUID() PRIMARY KEY
+```
+
+Purpose: Internal database identifier for a credential record.
+
+Example:
+
+text
+
+```text
+id = 9a4b72c1-3e9d-4a12-bc55-12e6aabb1234
+```
+
+When inserted?
+
+When a new passkey registration is successfully persisted, the database generates this UUID automatically if the application does not provide one.
+
+Where used?
+
+- Identifying a credential record internally.
+- Updating or deleting a particular passkey.
+- Managing multiple passkeys belonging to the same user.
+
+Important: This is not the WebAuthn credential ID. It is your application's database primary key.
+
+### 2. `user_entity_user_id`
+
+sql
+
+```sql
+user_entity_user_id VARCHAR(255) NOT NULL
+```
+
+Purpose: Identifies the user who owns the passkey.
+
+It references:
+
+sql
+
+```sql
+FOREIGN KEY (user_entity_user_id) REFERENCES user_entities(id)
+```
+
+Example:
+
+| user\_entities.id | user |
+| --- | --- |
+| user-1001 | krishna@example.com |
+
+Credential record:
+
+text
+
+```text
+user_entity_user_id = user-1001
+```
+
+When inserted?
+
+During passkey registration, when the user is already identified and the new credential is associated with their account.
+
+Where used during authentication?
+
+Spring Security uses the user-to-credential association to locate the user's registered credentials and verify the presented credential.
+
+A user can have multiple credential records.
+
+For example:
+
+| User | Credential |
+| --- | --- |
+| user-1001 | Windows Hello |
+| user-1001 | iPhone Passkey |
+| user-1001 | YubiKey |
+
+### 3. `credential_id`
+
+sql
+
+```sql
+credential_id VARCHAR(1024) NOT NULL UNIQUE
+```
+
+Purpose: The unique identifier of the WebAuthn credential generated during registration.
+
+This is one of the most important columns.
+
+During registration:
+
+1. Browser requests credential creation options from the server.
+2. Server generates a challenge and user information.
+3. Browser calls `navigator.credentials.create()`.
+4. Authenticator creates a new key pair.
+5. Browser returns the registration response containing the credential ID.
+6. Server validates the response and persists the credential ID.
+
+Example:
+
+text
+
+```text
+credential_id = Base64URL-encoded credential identifier
+```
+
+Where used during authentication?
+
+During login:
+
+1. Server provides the user's allowed credential IDs in the authentication options.
+2. Browser asks the authenticator to select a passkey.
+3. Authenticator returns the credential ID.
+4. Server uses that ID to find the corresponding stored public key.
+
+The credential ID is an identifier, not a secret or a cryptographic key.
+
+## B. Cryptographic verification columns
+
+### 4. `public_key`
+
+sql
+
+```sql
+public_key TEXT NOT NULL
+```
+
+Critical for login verificationPurpose: Stores the public key generated by the authenticator during passkey registration.
+
+WebAuthn uses asymmetric cryptography:
+
+Private key
+
+Stored by authenticator
+
+Never sent to your application server
+
+Public key
+
+Stored in your database
+
+Used by server to verify signatures
+
+Authentication
+
+Authenticator signs a server challenge using its private key.
+
+Your server verifies the signature using the stored public key.
+
+When inserted?
+
+During successful passkey registration, after the authenticator generates its key pair and the server validates the registration response.
+
+Where used during authentication?
+
+When the user logs in:
+
+1. Server generates an authentication challenge.
+2. Authenticator signs the challenge-related authentication data.
+3. Browser sends the signature to the server.
+4. Server retrieves the public key using `credential_id`.
+5. Server verifies the signature.
+
+The private key never needs to leave the authenticator.
+
+### 5. `signature_count`
+
+sql
+
+```sql
+signature_count BIGINT NOT NULL
+```
+
+Purpose: Stores the authenticator's signature counter, also called the signature counter or sign count.
+
+Example:
+
+| Login | Counter |
+| --- | --- |
+| Registration | 0 |
+| First login | 1 |
+| Second login | 2 |
+| Third login | 3 |
+
+When inserted?
+
+During registration, from the initial signature counter in the authenticator data.
+
+When updated?
+
+During authentication, using the counter returned by the authenticator.
+
+Where used?
+
+It helps detect possible cloned authenticators.
+
+For example:
+
+- Previously stored counter = 15.
+- New authentication counter = 16: normal progression.
+- Previously stored counter = 15.
+- New authentication counter = 8: potentially suspicious.
+
+Important: Not all authenticators implement a meaningful counter. Some always return zero, particularly synchronized passkeys. A zero or non-increasing counter is not automatically proof of cloning. The WebAuthn implementation must apply the appropriate counter policy.
+
+### 6. `public_key_credential_type`
+
+sql
+
+```sql
+public_key_credential_type VARCHAR(32) NOT NULL
+```
+
+Purpose: Stores the credential type.
+
+For WebAuthn, the standard value is:
+
+text
+
+```text
+public-key
+```
+
+When inserted?
+
+During registration, from the credential response.
+
+Where used?
+
+It identifies the type of credential being stored and processed.
+
+It is generally not the field used to decide whether the user is authenticated. The credential ID and public key are much more important for that.
+
+## C. Registration and usage metadata
+
+### 7. `created`
+
+sql
+
+```sql
+created TIMESTAMP NOT NULL
+```
+
+Purpose: Records when the passkey was registered.
+
+Example:
+
+text
+
+```text
+2026-11-28 05:30:00
+```
+
+When inserted?
+
+When the server successfully completes registration and saves the credential.
+
+Where used?
+
+- Displaying registration date in the user's passkey management page.
+- Auditing.
+- Identifying old or unfamiliar credentials.
+
+Normally, this value does not participate in cryptographic authentication.
+
+### 8. `last_used`
+
+sql
+
+```sql
+last_used TIMESTAMP
+```
+
+Purpose: Records the last successful authentication using this particular passkey.
+
+Example:
+
+text
+
+```text
+2026-11-28 05:45:00
+```
+
+When inserted?
+
+Initially, it can be `NULL`.
+
+When updated?
+
+After successful passkey authentication.
+
+Where used?
+
+- Displaying last-used information.
+- Identifying unused credentials.
+- Helping users recognize old devices.
+- Account security auditing.
+
+This is application metadata, not a WebAuthn protocol requirement.
+
+### 9. `label`
+
+sql
+
+```sql
+label VARCHAR(512)
+```
+
+Purpose: A friendly name for the passkey.
+
+Examples:
+
+text
+
+```text
+Windows Hello - Work Laptop
+iPhone 17 Passkey
+YubiKey - Backup
+MacBook Touch ID
+```
+
+When inserted?
+
+Usually when a user registers a passkey or subsequently renames it.
+
+Where used?
+
+In the user's passkey management screen.
+
+For example:
+
+| Passkey | Created | Last used |
+| --- | --- | --- |
+| Windows Hello | Nov 20 | Nov 28 |
+| iPhone Passkey | Nov 25 | Nov 27 |
+| YubiKey | Nov 26 | Never |
+
+The label is not sent to the authenticator as part of the cryptographic authentication process.
+
+## D. Authenticator backup and verification flags
+
+These columns are particularly relevant to modern passkeys.
+
+### 10. `backup_eligible`
+
+sql
+
+```sql
+backup_eligible BOOLEAN NOT NULL DEFAULT FALSE
+```
+
+WebAuthn BE flagPurpose: Indicates whether the credential is eligible for backup or synchronization.
+
+This corresponds to the WebAuthn Backup Eligibility (BE) flag.
+
+Examples:
+
+| Authenticator | Typical BE |
+| --- | --- |
+| Device-bound security key | false |
+| Synced passkey | true |
+
+When inserted?
+
+During registration, from the authenticator data returned by the authenticator.
+
+Where used?
+
+During authentication, the server can inspect this property to understand whether the credential is backup eligible.
+
+This flag is not proof that the credential has actually been backed up.
+
+### 11. `backup_state`
+
+sql
+
+```sql
+backup_state BOOLEAN NOT NULL DEFAULT FALSE
+```
+
+WebAuthn BS flagPurpose: Indicates whether the credential is currently backed up.
+
+This corresponds to the WebAuthn Backup State (BS) flag.
+
+Examples:
+
+| Backup eligible | Backup state | Meaning |
+| --- | --- | --- |
+| false | false | Not backup eligible |
+| true | false | Eligible, but not currently backed up |
+| true | true | Eligible and currently backed up |
+
+The combination `BE=false, BS=true` is invalid according to WebAuthn.
+
+When inserted?
+
+During registration, using the authenticator data.
+
+When updated?
+
+During subsequent authentication when the authenticator reports its current backup state.
+
+Where used?
+
+- Tracking synchronized passkeys.
+- Understanding authenticator backup status.
+- Applying additional security policies if required.
+
+### 12. `uv_initialized`
+
+sql
+
+```sql
+uv_initialized BOOLEAN NOT NULL DEFAULT FALSE
+```
+
+Purpose: This field needs a little care because its precise meaning depends on the Spring Security implementation/version that defines this schema.
+
+Do not automatically interpret it as the same thing as the current WebAuthn UV flag.
+
+WebAuthn has a User Verification (UV) flag in authenticator data. It indicates whether the authenticator verified the user during that ceremony, for example through a biometric or device PIN.
+
+`uv_initialized` is an implementation-specific persistence field, not one of the standard WebAuthn authenticator-data flag names.
+
+To establish exactly when Spring Security 7.0.0 populates and uses this column, we should inspect the corresponding credential repository/entity implementation.
+
+### 13. `authenticator_transports`
+
+sql
+
+```sql
+authenticator_transports VARCHAR(512)
+```
+
+Purpose: Stores the transport methods supported by the authenticator.
+
+Typical values include:
+
+| Transport | Meaning |
+| --- | --- |
+| `usb` | USB security key |
+| `nfc` | Near-field communication |
+| `ble` | Bluetooth Low Energy |
+| `internal` | Built-in platform authenticator |
+| `hybrid` | Cross-device authentication |
+
+Example:
+
+text
+
+```text
+internal
+```
+
+or:
+
+text
+
+```text
+usb,nfc
+```
+
+When inserted?
+
+During registration, using the transport information returned by the browser/client.
+
+Where used?
+
+When creating authentication options, the server can provide transport hints to the browser to help it select an appropriate authenticator.
+
+Important: Transports are hints, not proof of authenticator identity or security.
+
+## E. Attestation information
+
+These last two columns store information associated with the authenticator registration ceremony.
+
+### 14. `attestation_object`
+
+sql
+
+```sql
+attestation_object VARBINARY(1024)
+```
+
+Purpose: Stores the WebAuthn attestation object returned by the authenticator during registration.
+
+The attestation object contains three important pieces:
+
+- `fmt` – attestation format.
+- `authData` – authenticator data, including credential information and public key.
+- `attStmt` – attestation statement, which may contain a signature and certificate information.
+
+Conceptually:
+
+Attestation Object
+
+fmt
+
+Attestation format, such as none, packed or tpm
+
+authData
+
+RP ID hash, flags, counter, credential ID and public key
+
+attStmt
+
+Attestation statement, depending on the attestation format
+
+When inserted?
+
+During registration, when the browser returns the response from:
+
+javascript
+
+```javascript
+navigator.credentials.create()
+```
+
+Where used?
+
+Primarily during registration validation.
+
+The server can use this information to validate the authenticator's attestation, depending on the attestation policy.
+
+It is generally not required for every subsequent login because authentication uses the stored credential public key.
+
+### 15. `attestation_client_data_json`
+
+sql
+
+```sql
+attestation_client_data_json VARBINARY(1024)
+```
+
+Purpose: Stores the client data JSON generated by the browser during registration.
+
+It contains information such as:
+
+json
+
+```json
+{
+  "type": "webauthn.create",
+  "challenge": "server-generated-challenge",
+  "origin": "http://localhost:8080",
+  "crossOrigin": false
+}
+```
+
+When inserted?
+
+During passkey registration, from the browser's `clientDataJSON`.
+
+Where used?
+
+During registration validation, the server verifies:
+
+- The operation type is `webauthn.create`.
+- The challenge matches the challenge generated by the server.
+- The origin matches the configured allowed origin.
+- The response is valid for the registration ceremony.
+
+This helps prevent replay and origin-related attacks.
+
+Note: These two attestation columns are registration-related information. They are not the same as the stored public key, and they are not normally needed for each login.
+
+Also, check the `VARBINARY(1024)` size against the maximum attestation responses your application accepts. Attestation objects and client data can exceed 1 KB. Avoid silently truncating them.
+
+# 3. Complete WebAuthn registration flow: When are columns populated?
+
+Let's follow what happens when Krishna registers a new passkey.
+
+## Passkey registration
+
+1. User clicks Register Passkey
+   The application identifies Krishna using the existing authenticated session.
+2. Server generates registration options
+   Creates a challenge and user information.
+3. Browser calls `navigator.credentials.create()`
+   Windows Hello, Touch ID, or another authenticator generates a key pair.
+4. Browser sends registration response
+   The response includes credential ID, public key information, authenticator data, attestation object and client data.
+5. Spring Security validates registration
+   Verifies challenge, origin, RP ID hash, attestation and other applicable requirements.
+6. Credential is persisted
+   Spring Security saves the credential information in `user_credentials`.
+
+Here is what gets populated:
+
+| Column | Registration value |
+| --- | --- |
+| `id` | Generated UUID |
+| `user_entity_user_id` | Existing user's ID |
+| `credential_id` | Newly generated credential ID |
+| `public_key` | Newly generated public key |
+| `signature_count` | Initial authenticator counter |
+| `public_key_credential_type` | `public-key` |
+| `created` | Current timestamp |
+| `last_used` | Usually NULL |
+| `label` | Application-provided device name, if supplied |
+| `backup_eligible` | Initial BE flag |
+| `backup_state` | Initial BS flag |
+| `uv_initialized` | Implementation-specific value |
+| `authenticator_transports` | Reported transports |
+| `attestation_object` | Registration attestation object |
+| `attestation_client_data_json` | Registration client data |
+
+# 4. Complete WebAuthn authentication flow: Where are columns used?
+
+Now Krishna returns to the application and clicks Login with Passkey.
+
+## Passkey authentication
+
+1. User initiates login
+   Browser requests authentication options from the server.
+2. Server generates a challenge
+   If the username is known, Spring Security can retrieve the user's registered credentials.
+3. Browser calls `navigator.credentials.get()`
+   The authenticator selects the appropriate credential and signs the authentication data using its private key.
+4. Browser sends authentication response
+   Includes credential ID, authenticator data, client data and signature.
+5. Server retrieves credential
+   Uses `credential_id` to locate the stored credential and its public key.
+6. Server validates authentication
+   Checks challenge, origin, RP ID hash, user-presence/user-verification requirements and cryptographic signature.
+7. Credential state is updated
+   Updates signature counter, backup state and last-used information as appropriate.
+8. User is authenticated
+   Spring Security establishes the authenticated security context and session.
+
+## Which columns are actually used during login?
+
+| Column | Authentication usage |
+| --- | --- |
+| `credential_id` | Locate the registered credential |
+| `public_key` | Verify the signature |
+| `signature_count` | Detect suspicious counter behavior |
+| `user_entity_user_id` | Identify the credential owner |
+| `public_key_credential_type` | Identify credential type |
+| `backup_eligible` | Check BE flag consistency |
+| `backup_state` | Track current BS flag |
+| `authenticator_transports` | Transport hints, where applicable |
+| `last_used` | Updated after successful login |
+| `uv_initialized` | Depends on Spring Security implementation |
+| `id` | Internal record identification |
+| `created` | Audit/display information |
+| `label` | Display information |
+| `attestation_object` | Not normally needed during login |
+| `attestation_client_data_json` | Not normally needed during login |
+
+# 5. Special explanation: `uv_initialized`
+
+I checked the Spring Security 7.0.0 `CredentialRecord` API documentation. Its definition is:
+
+> `uvInitialized` indicates whether any credential from this public key credential source has had the UV flag set.
+>
+> Home
+>
+> +1
+
+In practical terms:
+
+- `false`: User verification has not been recorded for this credential.
+- `true`: User verification has been recorded at least once.
+
+The UV flag means the authenticator verified the user, for example through:
+
+- Fingerprint.
+- Face recognition.
+- Device PIN.
+
+This is different from simply touching a security key, which can satisfy user presence (UP) without satisfying user verification (UV).
+
+Important: `uv_initialized` is not a timestamp and does not tell you whether biometric verification happened during the most recent login.
+
+# 6. How the tables work together
+
+Your application also has a `user_entities` table.
+
+The relationship looks like this:
+
+user\_entities
+
+Parent
+
+User identity information
+
+- id (Primary Key)
+- name
+- display\_name
+
+One user can have multiple credentials
+
+Credential 1
+
+user\_credentials
+
+Credential 2
+
+user\_credentials
+
+Credential 3
+
+user\_credentials
+
+For example:
+
+User Krishna
+
+| user\_entities | Value |
+| --- | --- |
+| id | user-1001 |
+| name | krishna@example.com |
+| display\_name | Krishna |
+
+His registered credentials
+
+| Credential | Label | Backup eligible |
+| --- | --- | --- |
+| Credential A | Windows Hello | No |
+| Credential B | iPhone Passkey | Yes |
+| Credential C | YubiKey | No |
+
+All three records reference `user-1001`.
+
+# 7. Important implementation observations
+
+Since you're using Spring Security 7.0.0, there are a few things worth noting about your schema.
+
+1. `credential_id` is unique, which is important for credential lookup.
+2. `public_key` must preserve the original COSE public key representation correctly.
+3. `signature_count` must be updated according to the authenticator's counter behavior.
+4. `backup_eligible` and `backup_state` should be updated consistently.
+5. `attestation_object` and `attestation_client_data_json` should be large enough for the registration responses you accept.
+6. `last_used` should be updated only after successful authentication.
+7. `label` is user-facing metadata, not a cryptographic security property.
+
+For reference, the official [Spring Security 7.0.0 CredentialRecord API](<https://docs.spring.io/spring-security/site/docs/7.0.0/api/org/springframework/security/web/webauthn/api/CredentialRecord.html?utm_source=chatgpt.com>) describes these fields and their meanings.
+
+# 8. My recommendation: Understand the actual Spring Security implementation
+
+The best way to understand your application is to follow these three Spring Security components:
+
+| Component | Responsibility |
+| --- | --- |
+| `JdbcUserCredentialRepository` | Reads and writes `user_credentials` |
+| `JdbcUserEntityRepository` | Reads and writes `user_entities` |
+| `WebAuthnAuthenticationFilter` | Processes passkey authentication |
+
+I would particularly recommend debugging these methods:
+
+- `findByCredentialId()` – How a credential is retrieved.
+- `save()` – How registration information is persisted.
+- `update()` – How credential information changes after authentication.
+
+The exact method names depend on the repository interface and implementation.
+
+One particularly useful next step: I can walk you through the actual Spring Security 7.0.0 source code, method by method, showing exactly how `WebAuthnAuthenticationFilter` retrieves `credential_id`, verifies the signature using `public_key`, checks the counter and ultimately creates an authenticated Spring Security session.
+
+---------------------------------------------------------------------------------------------------------
+Let's follow the complete flow in your Spring Boot 4.0.0 + Spring Security 7.0.0 Passkeys application, from registering a passkey to successfully logging in.
+
+# 1. Overall architecture
+
+User / Browser
+
+Chrome, Edge, Windows Hello, Touch ID
+
+HTTP requests
+
+## Spring Boot Application
+
+Spring Security 7.0
+
+SecurityFilterChain
+
+Registration
+
+WebAuthnRegistrationFilter
+
+Authentication
+
+WebAuthnAuthenticationFilter
+
+WebAuthnRelyingPartyOperations
+
+Challenge, credential registration and verification
+
+UserCredentialRepository / UserEntityRepository
+
+Credential and user persistence
+
+## H2 Database
+
+user\_entities
+
+User information
+
+user\_credentials
+
+Passkey information
+
+# 2. Flow A – Passkey registration
+
+Suppose Krishna logs in using his username and password for the first time and clicks Register Passkey.
+
+Registration flow1. User clicks Register Passkey
+   Browser sends:
+   http
+   ```http
+   POST /webauthn/register/options
+   ```
+   User must already be authenticated.
+2. Spring Security receives request
+   `WebAuthnRegistrationFilter` handles registration-related operations.
+   The registration options repository stores the generated options/challenge, typically in the HTTP session.
+3. Server generates registration challenge
+   Example:
+   json
+   ```json
+   {
+     "challenge": "random-server-challenge",
+     "rp": {
+       "id": "localhost",
+       "name": "Passkeys Demo"
+     },
+     "user": {
+       "name": "krishna@example.com",
+       "displayName": "Krishna"
+     }
+   }
+   ```
+4. Browser invokes authenticator
+   javascript
+   ```javascript
+   navigator.credentials.create({
+       publicKey: options
+   });
+   ```
+   Windows Hello / Touch ID creates a public-private key pair.
+5. Authenticator generates credential
+   Private key
+   Remains with authenticator
+   Public key
+   Returned to server during registration
+6. Browser sends registration response
+   http
+   ```http
+   POST /webauthn/register
+   ```
+   Includes:
+   - Credential ID
+   - Attestation object
+   - Client data JSON
+   - Authenticator transports
+   - Optional label
+7. Spring Security validates registration
+   `WebAuthnRegistrationFilter` delegates registration processing to the WebAuthn relying-party operations.
+   Validates the challenge, origin, RP ID and applicable attestation requirements.
+8. Save credential in database
+   `user_credentials` gets a new record.
+   Registration completed
+
+## Database insertion during registration
+
+INSERTsql
+
+```sql
+INSERT INTO user_credentials (
+    user_entity_user_id,
+    credential_id,
+    public_key,
+    signature_count,
+    public_key_credential_type,
+    created,
+    backup_eligible,
+    backup_state,
+    uv_initialized,
+    authenticator_transports,
+    attestation_object,
+    attestation_client_data_json
+)
+VALUES (...);
+```
+
+The actual insert is performed by your configured repository, not necessarily by a handwritten SQL statement.
+
+# 3. Flow B – Passkey authentication
+
+Now Krishna returns to your application and clicks Login with Passkey.
+
+Authentication flow1. User clicks Login with Passkey
+   Browser sends:
+   http
+   ```http
+   POST /webauthn/authenticate/options
+   ```
+2. Server generates authentication challenge
+   A random challenge is created and stored temporarily, typically in the HTTP session.
+   If the username is known, the server can include the user's registered credential IDs in the options.
+3. Browser invokes authenticator
+   javascript
+   ```javascript
+   navigator.credentials.get({
+       publicKey: options
+   });
+   ```
+4. Authenticator selects the passkey
+   The authenticator identifies the credential and uses its private key to sign the authentication data.
+5. Browser sends authentication response
+   http
+   ```http
+   POST /login/webauthn
+   ```
+   Contains:
+   - Credential ID
+   - Client data JSON
+   - Authenticator data
+   - Signature
+6. WebAuthnAuthenticationFilter processes request
+   The filter extracts the authentication response and delegates verification to the authentication manager / relying-party operations.
+7. Server retrieves credential
+   Looks up the credential using `credential_id`.
+   Example:
+   sql
+   ```sql
+   SELECT *
+   FROM user_credentials
+   WHERE credential_id = ?;
+   ```
+8. Server retrieves public key
+   Reads the stored `public_key` associated with the credential.
+9. Server verifies signature
+   Verifies the signature using the stored public key.
+   Also checks challenge, origin, RP ID hash, user-presence and applicable user-verification requirements.
+10. Server updates credential metadata
+    Updates signature counter and backup state as appropriate, and records successful use.
+11. Spring Security establishes authentication
+    Creates an authenticated security context and establishes the session.
+    Login successful\!
+
+# 4. Which database columns participate in each step?
+
+This is particularly useful when debugging your application.
+
+| Step | Database column | Operation |
+| --- | --- | --- |
+| Registration | `user_entity_user_id` | INSERT |
+| Registration | `credential_id` | INSERT |
+| Registration | `public_key` | INSERT |
+| Registration | `signature_count` | INSERT |
+| Registration | `created` | INSERT |
+| Registration | `backup_eligible` | INSERT |
+| Registration | `backup_state` | INSERT |
+| Registration | `uv_initialized` | INSERT |
+| Registration | `authenticator_transports` | INSERT |
+| Registration | `attestation_object` | INSERT |
+| Registration | `attestation_client_data_json` | INSERT |
+| Login | `credential_id` | SELECT |
+| Login | `public_key` | SELECT |
+| Login | `signature_count` | SELECT / UPDATE |
+| Login | `backup_state` | SELECT / UPDATE |
+| Login | `last_used` | UPDATE |
+| Login | `user_entity_user_id` | SELECT |
+
+# 5\. Actual Spring Security classes to debug in IntelliJ
+
+These are the most useful classes in your Spring Security 7.0.0 dependency.
+
+| Class | What to investigate |
+| --- | --- |
+| `WebAuthnRegistrationFilter` | Registration HTTP request |
+| `WebAuthnAuthenticationFilter` | Authentication HTTP request |
+| `WebAuthnRelyingPartyOperations` | Registration and assertion processing |
+| `CredentialRecord` | Stored credential representation |
+| `UserCredentialRepository` | Credential persistence contract |
+| `JdbcUserCredentialRepository` | JDBC credential persistence, if using this implementation |
+
+Useful official references:
+
+- [Spring Security 7.0 Passkeys documentation](<https://docs.spring.io/spring-security/reference/7.0/servlet/authentication/passkeys.html?utm_source=chatgpt.com>)
+- [WebAuthnRegistrationFilter API](<https://docs.spring.io/spring-security/site/docs/7.0.x/api/org/springframework/security/web/webauthn/registration/WebAuthnRegistrationFilter.html?utm_source=chatgpt.com>)
+- [CredentialRecord API](<https://docs.spring.io/spring-security/site/docs/7.0.x/api/org/springframework/security/web/webauthn/api/CredentialRecord.html?utm_source=chatgpt.com>)
+- [WebAuthnAuthenticationFilter API](<https://docs.spring.io/spring-security/site/docs/7.0.x-SNAPSHOT/api/org/springframework/security/web/webauthn/authentication/WebAuthnAuthenticationFilter.html?utm_source=chatgpt.com>)
+
+# 6\. The most important distinction
+
+Remember these three operations:
+
+Registration
+
+`credential_id` \+ `public_key` are saved in the database.
+
+Authentication
+
+`credential_id` retrieves the stored `public_key`.
+
+Verification
+
+The stored public key verifies the signature produced by the authenticator's private key.
+
+One important clarification for your implementation: Spring Security's default authentication endpoint is `POST /login/webauthn`, whereas the registration endpoint is `POST /webauthn/register`. Your custom configuration should preserve that distinction.
+
+The diagrams describe the standard Spring Security flow; your exact JDBC implementation and metadata-update behavior can be confirmed by inspecting your configured repository classes.
+
+
+
+

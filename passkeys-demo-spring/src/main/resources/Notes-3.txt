@@ -1,0 +1,368 @@
+Let's understand Passkeys through a real-world use case, following what the user does, what the browser does, what Spring Security does, and what happens in the database at every step.
+
+We'll use your application:
+
+- Application: `http://localhost:8080`
+- Framework: Spring Boot 4.0.0
+- Security: Spring Security 7.0.0
+- Database: H2
+- User: Krishna
+- Email: `krishna@example.com`
+
+# Use case 1: Krishna registers for the application
+
+Objective: Krishna creates an account and registers a passkey so that he can log in without entering a password in the future.
+
+Step 1 – User registration
+
+Krishna opens:
+
+`http://localhost:8080/register`
+
+He enters:
+
+| Field | Value |
+| --- | --- |
+| Name | Krishna |
+| Email | krishna@example.com |
+| Password | \*\*\*\*\*\*\*\* |
+
+He clicks Register.
+
+Backend action:
+
+Your application creates a user record in `user_entities`.
+
+sql
+
+```sql
+INSERT INTO user_entities (...);
+```
+
+Database: user\_entities INSERTStep 2 – User logs in
+
+Krishna enters his username and password.
+
+Spring Security authenticates him using your `UserDetailsService`.
+
+If successful, Spring Security establishes an authenticated session.
+
+Important: At this point, Krishna has an application account, but no passkey is registered yet.
+
+Authenticated session createdStep 3 – User chooses Register Passkey
+
+Krishna opens his dashboard and clicks:
+
+`Register Passkey`
+
+Browser initiates the registration process.
+
+http
+
+```http
+POST /webauthn/register/options
+```
+
+Spring Security checks the authenticated user and prepares registration options.
+
+Step 4 – Server creates challenge
+
+Spring Security generates a random challenge.
+
+Example:
+
+text
+
+```text
+Challenge = ABC123XYZ...
+```
+
+Why?
+
+To ensure that the registration response belongs to this registration request and is not a previously captured response.
+
+The challenge is temporarily stored for subsequent verification.
+
+Step 5 – Browser contacts authenticator
+
+Browser receives registration options and invokes:
+
+javascript
+
+```javascript
+navigator.credentials.create({
+    publicKey: options
+});
+```
+
+Windows Hello might display:
+
+"Create a passkey for localhost?"
+
+Krishna approves using his fingerprint, face or device PIN.
+
+How to create and use a passkey
+
+[stickypassword.com](<https://www.stickypassword.com/help/how-to-create-and-use-a-passkey-1165?utm_source=chatgpt.com>)
+
+Step 6 – Authenticator generates keys
+
+The authenticator generates a key pair.
+
+Private key
+
+Stays with authenticator
+
+Used to sign future authentication challenges.
+
+Public key
+
+Sent to server
+
+Used by the server to verify future signatures.
+
+Step 7 – Browser sends registration response
+
+Browser sends the credential response to:
+
+http
+
+```http
+POST /webauthn/register
+```
+
+This response includes the credential ID, attestation object and client data JSON.
+
+Spring Security verifies the registration response.
+
+It checks the challenge, origin and relying party information, among other applicable registration checks.
+
+Step 8 – Save passkey
+
+Spring Security persists the registered credential.
+
+`user_credentials` receives a new record.
+
+| Column | Example / purpose |
+| --- | --- |
+| `id` | Internal record ID |
+| `user_entity_user_id` | Krishna's user ID |
+| `credential_id` | Passkey identifier |
+| `public_key` | Public key |
+| `signature_count` | Initial authenticator counter |
+| `created` | Registration timestamp |
+| `last_used` | Initially NULL |
+| `backup_eligible` | Backup eligibility flag |
+| `backup_state` | Current backup state |
+| `uv_initialized` | User-verification status |
+| `authenticator_transports` | Supported transports |
+| `attestation_object` | Registration attestation data |
+| `attestation_client_data_json` | Original client data |
+
+Passkey successfully registered
+
+# Use case 2: Krishna logs in using his passkey
+
+Objective: Krishna returns the next day. He wants to log in without entering his password.
+
+Step 1 – User opens login page
+
+Krishna opens:
+
+`http://localhost:8080/login`
+
+He chooses Login with Passkey.
+
+Step 2 – Browser requests authentication options
+
+http
+
+```http
+POST /webauthn/authenticate/options
+```
+
+The server generates a new random challenge.
+
+Example:
+
+text
+
+```text
+Challenge = DEF456ABC...
+```
+
+The challenge is temporarily stored for verification.
+
+If the username is known, the server can also provide the registered credential IDs.
+
+Step 3 – Browser invokes authenticator
+
+Browser calls:
+
+javascript
+
+```javascript
+navigator.credentials.get({
+    publicKey: options
+});
+```
+
+Windows Hello asks Krishna to verify his identity.
+
+Duo Universal Prompt Two-Factor Authentication for Epic Hyperdrive Clients | Cisco Duo
+
+[duo.com](<https://duo.com/docs/epic-hyperdrive?utm_source=chatgpt.com>)
+
+Step 4 – Authenticator signs challenge
+
+The authenticator retrieves the corresponding private key and signs the authentication data.
+
+Conceptually:
+
+text
+
+```text
+Signature =
+    Sign(privateKey, authenticatorData + clientDataHash)
+```
+
+The private key never leaves the authenticator.
+
+Step 5 – Browser sends authentication response
+
+http
+
+```http
+POST /login/webauthn
+```
+
+The request contains:
+
+- Credential ID
+- Client data JSON
+- Authenticator data
+- Digital signature
+- User handle, when applicable
+  Step 6 – Server retrieves credential
+  Spring Security looks up the credential using its credential ID.
+
+sql
+
+```sql
+SELECT *
+FROM user_credentials
+WHERE credential_id = ?;
+```
+
+It retrieves Krishna's public key and associated credential information.
+
+Step 7 – Server verifies signature
+
+Spring Security verifies the signature using the stored public key.
+
+It also validates the challenge, origin, RP ID hash and authenticator flags.
+
+The key question:
+
+"Does this signature prove that the party possessing the registered private key signed this authentication response?"
+
+If verification fails, authentication is rejected.
+
+Step 8 – Update credential
+
+Following successful authentication, relevant credential metadata can be updated:
+
+| Column | Action |
+| --- | --- |
+| `signature_count` | Update if applicable |
+| `last_used` | Update |
+| `backup_state` | Update if applicable |
+
+Counter validation must account for authenticators that do not provide a meaningful increasing counter.
+
+Step 9 – Spring Security logs Krishna in
+
+Spring Security establishes an authenticated `Authentication` object and stores the security context in the session.
+
+Browser is redirected to:
+
+text
+
+```text
+/dashboard
+```
+
+Login successful – No password required
+
+# Use case 3: What happens if Krishna loses his device?
+
+This is important for understanding why the database stores the public key.
+
+1. Krishna loses his laptop.
+2. His private key was protected by the authenticator on that laptop.
+3. Your server still has the public key in `user_credentials`.
+4. However, the server cannot recreate the lost private key.
+5. Krishna must use another registered passkey, a synchronized passkey on another device, or your account recovery process.
+
+This is why users should ideally register more than one passkey.
+
+# 4. Complete lifecycle in one diagram
+
+This is the overall application journey:
+
+1. User registers account
+
+user\_entities – INSERT
+
+2. User logs in with password
+
+Spring Security authentication
+
+3. Register Passkey
+
+Generate registration challenge
+
+4. Authenticator generates key pair
+
+Private key + Public key
+
+5. Save public key and credential
+
+user\_credentials – INSERT
+
+## Next visit
+
+6. User clicks Login with Passkey
+
+Generate authentication challenge
+
+7. Authenticator signs challenge
+
+Uses private key
+
+8. Server retrieves public key
+
+user\_credentials – SELECT
+
+9. Verify signature
+
+Validate challenge and authenticator response
+
+10. Authenticated session
+
+Redirect to /dashboard
+
+## 5\. What I recommend doing next in your project
+
+The next useful exercise is to follow the actual source code in IntelliJ, rather than just understanding the conceptual flow.
+
+Put breakpoints in these classes:
+
+1. `WebAuthnRegistrationFilter`
+2. `WebAuthnAuthenticationFilter`
+3. `WebAuthnRelyingPartyOperations`
+4. Your configured `UserCredentialRepository` implementation.
+
+Then perform registration and login separately.
+
+One question: Would you like to trace the actual Spring Security 7.0.0 source code, method by method, starting with what happens when the browser sends `POST /webauthn/register/options`?
